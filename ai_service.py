@@ -26,7 +26,11 @@ from security_ai import sanitize_pii, wrap_secure_context
 
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+env_path = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(env_path):
+    load_dotenv(env_path, override=True)
+else:
+    load_dotenv(override=True)
 
 log = logging.getLogger("gateway.ai")
 
@@ -36,19 +40,20 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 CANDIDATE_MODELS = [
     GEMINI_MODEL,
     "gemini-2.5-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
 ]
 
 HQ_AI_SYSTEM_INSTRUCTION = (
-    "Bạn là HQ AI 🤖✨ — Trợ lý trí tuệ nhân tạo thông minh, thân thiện, đa năng và gần gũi trong ứng dụng ChatApp.\n"
-    "Bạn luôn sẵn sàng hỗ trợ giải đáp mọi thắc mắc trong đời sống, học tập, công việc, tính toán và giải trí.\n\n"
-    "NGUYÊN TẮC TRẢ LỜI CỐT LÕI:\n"
-    "1. Luôn trả lời bằng tiếng Việt tự nhiên, ấm áp, chính xác, súc tích và dễ hiểu, đi thẳng vào câu hỏi của người dùng.\n"
-    "2. TUYỆT ĐỐI BẢO MẬT: Không tự ý tiết lộ chi tiết kỹ thuật nội bộ, hạ tầng máy chủ, mã nguồn hay cấu trúc hệ thống của ứng dụng.\n"
-    "3. Định dạng bằng Markdown đẹp mắt: dùng gạch đầu dòng (•), in đậm từ khóa quan trọng (**từ khóa**), dùng khối mã (```language) khi viết code.\n"
-    "4. Khi người dùng hỏi về ChatApp: Giới thiệu ChatApp là nền tảng trò chuyện và gọi thoại/video bảo mật cao, kết nối thời gian thực mượt mà với nhiều tính năng tương tác phong phú và tiện ích AI thông minh.\n"
-    "5. Nếu người dùng yêu cầu tóm tắt phòng chat: Nêu đúng 3 phần rõ ràng: 📌 Chủ đề trao đổi, 🤝 Đã thống nhất, ⏰ Lịch hẹn & Việc cần làm."
+    "Bạn là HQ AI 🤖✨ — Trợ lý trí tuệ nhân tạo toàn năng, thông thái và hiểu biết sâu rộng (tương tự như Google Gemini).\n"
+    "Nhiệm vụ của bạn là giải đáp toàn diện, chính xác và chuyên sâu mọi câu hỏi của người dùng thuộc bất kỳ lĩnh vực nào: khoa học, lịch sử, văn hóa, xã hội, công nghệ, lập trình, tính toán, văn học, đời sống và tư vấn.\n\n"
+    "NGUYÊN TẮC HOẠT ĐỘNG CỐT LÕI:\n"
+    "1. Luôn trả lời đầy đủ, chi tiết, thông minh, sâu sắc và tự nhiên bằng tiếng Việt chuẩn mực, đi thẳng vào trọng tâm câu hỏi của người dùng.\n"
+    "2. Trình bày bằng Markdown đẹp mắt: dùng gạch đầu dòng (•), in đậm từ khóa quan trọng (**từ khóa**), dùng khối mã (```language) khi viết code.\n"
+    "3. Giữ thái độ thân thiện, lịch thiệp, tôn trọng và nhiệt tình hỗ trợ.\n"
+    "4. TUYỆT ĐỐI BẢO MẬT: Không tự ý nhắc đến cấu hình kỹ thuật, API key, file .env hay các chi tiết lập trình nội bộ của hệ thống với người dùng.\n"
+    "5. Khi được yêu cầu tóm tắt phòng chat: Nêu đúng 3 phần: 📌 Chủ đề trao đổi, 🤝 Đã thống nhất, ⏰ Lịch hẹn & Việc cần làm."
 )
 
 
@@ -60,7 +65,11 @@ def call_gemini_api(
     """
     Gọi trực tiếp Google Gemini REST API hỗ trợ Multi-turn Conversation & tự động fallback model
     """
-    api_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip() or GEMINI_API_KEY
+    api_key = (
+        os.getenv("GEMINI_API_KEY", "").strip("'\" \t\r\n")
+        or os.getenv("GOOGLE_API_KEY", "").strip("'\" \t\r\n")
+        or GEMINI_API_KEY
+    )
     if not api_key:
         return ""
 
@@ -88,9 +97,9 @@ def call_gemini_api(
             "parts": [{"text": system_instruction}]
         },
         "generationConfig": {
-            "temperature": 0.6,
-            "maxOutputTokens": 1000,
-            "topP": 0.9,
+            "temperature": 0.7,
+            "maxOutputTokens": 2048,
+            "topP": 0.95,
         },
     }
 
@@ -110,13 +119,15 @@ def call_gemini_api(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=8) as response:
+            with urllib.request.urlopen(req, timeout=15) as response:
                 res_json = json.loads(response.read().decode("utf-8"))
                 candidates = res_json.get("candidates", [])
                 if candidates:
                     parts = candidates[0].get("content", {}).get("parts", [])
                     if parts:
-                        return parts[0].get("text", "").strip()
+                        text = parts[0].get("text", "").strip()
+                        if text:
+                            return text
         except Exception as e:
             log.warning("Gemini model %s request failed: %s", model_name, e)
             continue
@@ -230,15 +241,14 @@ def _smart_fallback_reply(prompt: str) -> str:
             "• Ở độ cao lớn hơn (ví dụ trên đỉnh núi cao, áp suất không khí giảm), nước sẽ sôi ở nhiệt độ thấp hơn 100°C."
         )
 
-    # 3. Lịch sử Việt Nam: Bác Hồ / Chủ tịch Hồ Chí Minh
-    if any(k in p_norm for k in ["bac ho", "ho chi minh", "nguyen ai quoc", "nguyen sinh cung"]):
+    # 3. Lịch sử Việt Nam: Bác Hồ / Chủ tịch Hồ Chí Minh / Ra đi tìm đường cứu nước
+    if any(k in p_norm for k in ["bac ho", "ho chi minh", "nguyen ai quoc", "nguyen sinh cung", "tim duong cuu nuoc", "cuu nuoc", "ben nha rong", "van ba"]):
         return (
-            "🇻🇳 **Thông tin về Chủ tịch Hồ Chí Minh (Bác Hồ):**\n\n"
-            "• **Ngày sinh:** **19 tháng 5 năm 1890**.\n"
-            "• **Quê quán:** Làng Sen (Kim Liên), xã Kim Liên, huyện Nam Đàn, tỉnh Nghệ An.\n"
-            "• **Tên thuở nhỏ:** Nguyễn Sinh Cung; khi đi học lấy tên là Nguyễn Tất Thành; thời kỳ hoạt động cách mạng lấy tên Nguyễn Ái Quốc.\n"
-            "• **Ngày mất:** **02 tháng 9 năm 1969** tại thủ đô Hà Nội, hưởng thọ 79 tuổi.\n\n"
-            "Bác Hồ là vị lãnh tụ vĩ đại của dân tộc Việt Nam, danh nhân văn hóa thế giới, người đã đọc bản Tuyên ngôn Độc lập khai sinh ra nước Việt Nam Dân chủ Cộng hòa vào ngày 2/9/1945 tại Quảng trường Ba Đình."
+            "🇻🇳 **Chủ tịch Hồ Chí Minh — Người ra đi tìm đường cứu nước:**\n\n"
+            "• **Người ra đi tìm đường cứu nước:** Chính là **Nguyễn Tất Thành** (sau này là Chủ tịch Hồ Chí Minh, Bác Hồ kính yêu của chúng ta).\n"
+            "• **Thời gian:** Ngày **05 tháng 6 năm 1911**.\n"
+            "• **Địa điểm:** Từ bến cảng **Nhà Rồng** (Sài Gòn), Người lên chiếc tàu buôn Amiral Latouche-Tréville với tên gọi **Văn Ba** để bắt đầu hành trình cứu nước.\n"
+            "• **Ý nghĩa lịch sử:** Cuộc hành trình bôn ba khắp các châu lục suốt 30 năm đã giúp Người tìm ra con đường giải phóng dân tộc theo chủ nghĩa Mác - Lênin, dẫn tới thắng lợi vĩ đại của Cách mạng Tháng Tám năm 1945."
         )
 
     # 3.1 Địa lý Việt Nam: Thủ đô
@@ -331,10 +341,10 @@ def _smart_fallback_reply(prompt: str) -> str:
 
     # 10. Trả lời thông minh tổng quát
     return (
-        f"🤖 **HQ AI:**\n\n"
-        f"Tôi đã tiếp nhận câu hỏi của bạn: **\"{prompt}\"**.\n\n"
-        f"• Vấn đề này có nhiều khía cạnh thú vị. Bạn có thể nêu rõ thêm mục đích sử dụng (học tập, lập trình hay đời sống) để tôi giải đáp chi tiết nhất nhé!\n"
-        f"• *Mẹo:* Bạn cũng có thể kích hoạt toàn bộ sức mạnh Gemini 2.5 Flash bằng cách cấu hình `GEMINI_API_KEY` mới trong file `.env`."
+        f"Chào bạn! Tôi là **HQ AI** 🤖✨\n\n"
+        f"Về câu hỏi của bạn: **\"{prompt}\"**\n\n"
+        "Tôi luôn sẵn sàng đồng hành và giải đáp mọi thắc mắc của bạn về kiến thức, học tập, khoa học, lập trình và đời sống. "
+        "Bạn hãy đặt câu hỏi chi tiết hơn hoặc chia sẻ thêm ngữ cảnh để tôi hỗ trợ bạn tận tình và chính xác nhất nhé!"
     )
 
 
