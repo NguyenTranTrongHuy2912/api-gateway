@@ -1868,8 +1868,9 @@ async def record_call_history_message(room_id: str, sender_id: str, content: str
     )
 
     try:
-        await stub.SendMessage(grpc_request, timeout=GRPC_TIMEOUT)
-    except grpc.RpcError as e:
+        if stub is not None:
+            await stub.SendMessage(grpc_request, timeout=GRPC_TIMEOUT)
+    except Exception as e:
         log.warning("Could not record call message via gRPC, falling back to Mongo: %s", e)
         if mongo_db is not None:
             try:
@@ -1898,12 +1899,34 @@ async def record_call_history_message(room_id: str, sender_id: str, content: str
     # Gửi thông báo đẩy (Push Notification)
     await notify_new_message(room_id, sender_id, content, "TEXT", stub)
 
+    # Gửi sự kiện WebSocket NEW_MESSAGE trực tiếp tới các thành viên để giao diện cập nhật ngay lập tức
+    ws_event = {
+        "type": "NEW_MESSAGE",
+        "message": {
+            "message_id": call_msg_id,
+            "room_id": room_id,
+            "sender_id": sender_id,
+            "content": content,
+            "timestamp": now_ms,
+            "type": "TEXT",
+        },
+        "timestamp": now_ms,
+    }
+    try:
+        if mongo_db is not None:
+            r_doc = mongo_db["rooms"].find_one({"_id": room_id}, {"member_ids": 1})
+            if r_doc and "member_ids" in r_doc:
+                for uid in r_doc["member_ids"]:
+                    asyncio.create_task(send_ws_to_user(uid, ws_event))
+    except Exception as ex:
+        log.warning("Could not broadcast call history ws event: %s", ex)
+
 
 async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stub):
     """Xử lý điều phối tín hiệu WebRTC (Signaling) và ghi nhận trạng thái cuộc gọi"""
     msg_type = data.get("type")
     call_id = data.get("call_id") or str(uuid.uuid4())
-    receiver_id = data.get("receiver_id")
+    receiver_id = data.get("receiver_id") or data.get("target_id")
     room_id = data.get("room_id")
     call_type = data.get("call_type", "audio")
 
@@ -1924,25 +1947,32 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
             "sdp": data.get("sdp"),
         }
 
-        # Luôn gửi High-Priority Push Notification tới người nhận để đánh thức thiết bị
-        call_title = "📞 Cuộc gọi thoại đến" if call_type == "audio" else "📹 Cuộc gọi video đến"
-        call_body = f"{caller_name} đang gọi điện cho bạn..."
-        asyncio.create_task(send_push_notification(
-            [receiver_id],
-            title=call_title,
-            body=call_body,
-            data={
-                "type": "CALL_OFFER",
-                "call_id": call_id,
-                "caller_id": sender_user_id,
-                "caller_name": caller_name,
-                "caller_avatar": data.get("caller_avatar", ""),
-                "room_id": room_id,
-                "call_type": call_type,
-            }
-        ))
+        # Lưu cuộc gọi chờ để nhận ngay nếu client mở app hoặc kết nối lại WebSocket
+        if receiver_id:
+            pending_call_offers[receiver_id] = call_id
 
-        if is_online:
+        # Luôn gửi High-Priority Push Notification tới người nhận để đánh thức thiết bị
+        try:
+            call_title = "📞 Cuộc gọi thoại đến" if call_type == "audio" else "📹 Cuộc gọi video đến"
+            call_body = f"{caller_name} đang gọi điện cho bạn..."
+            asyncio.create_task(send_push_notification(
+                [receiver_id] if receiver_id else [],
+                title=call_title,
+                body=call_body,
+                data={
+                    "type": "CALL_OFFER",
+                    "call_id": call_id,
+                    "caller_id": sender_user_id,
+                    "caller_name": caller_name,
+                    "caller_avatar": data.get("caller_avatar", ""),
+                    "room_id": room_id,
+                    "call_type": call_type,
+                }
+            ))
+        except Exception as push_err:
+            log.warning("Push notification trigger error: %s", push_err)
+
+        if receiver_id:
             await send_ws_to_user(receiver_id, {
                 "type": "CALL_OFFER",
                 "call_id": call_id,
@@ -1955,9 +1985,8 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
                 "sdp": data.get("sdp"),
                 "timestamp": int(time.time() * 1000),
             })
-        else:
-            pending_call_offers[receiver_id] = call_id
-            log.info("Receiver %s is offline. Call %s queued and push notification sent.", receiver_id, call_id)
+            if not is_online:
+                log.info("Receiver %s is offline. Call %s queued and push notification sent.", receiver_id, call_id)
 
         # Lên lịch tự động timeout sau 45s nếu người nhận không mở máy hoặc không trả lời
         async def call_timeout_checker(cid: str, s_uid: str, rec_uid: str, r_id: str, c_type: str):
@@ -1965,7 +1994,7 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
             c_info = active_calls.get(cid)
             if c_info and c_info.get("status") == "ringing":
                 active_calls.pop(cid, None)
-                if pending_call_offers.get(rec_uid) == cid:
+                if rec_uid and pending_call_offers.get(rec_uid) == cid:
                     pending_call_offers.pop(rec_uid, None)
                 await send_ws_to_user(s_uid, {
                     "type": "CALL_HANGUP",
@@ -1983,6 +2012,8 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
         caller_id = data.get("caller_id")
         accepted = data.get("accepted", False)
         call_info = active_calls.get(call_id)
+        if receiver_id and pending_call_offers.get(receiver_id) == call_id:
+            pending_call_offers.pop(receiver_id, None)
 
         if accepted:
             if call_info:
@@ -2023,7 +2054,7 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
 
     elif msg_type == "CALL_HANGUP":
         call_info = active_calls.pop(call_id, None)
-        other_user_id = data.get("target_id")
+        other_user_id = data.get("target_id") or data.get("receiver_id")
         reason = data.get("reason", "ended")
         duration = data.get("duration_seconds", 0)
 
@@ -2031,6 +2062,8 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
             other_user_id = call_info["receiver_id"] if sender_user_id == call_info["caller_id"] else call_info["caller_id"]
 
         if other_user_id:
+            if pending_call_offers.get(other_user_id) == call_id:
+                pending_call_offers.pop(other_user_id, None)
             await send_ws_to_user(other_user_id, {
                 "type": "CALL_HANGUP",
                 "call_id": call_id,
@@ -2051,7 +2084,11 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
                 call_icon = "📞 Cuộc gọi thoại" if c_type == "audio" else "📹 Cuộc gọi video"
                 content = f"{call_icon} ({time_str})"
                 await record_call_history_message(curr_room_id, caller_id, content, stub)
-            elif reason in ("canceled", "timeout", "offline"):
+            elif reason in ("declined", "rejected"):
+                call_icon = "Cuộc gọi thoại bị từ chối" if c_type == "audio" else "Cuộc gọi video bị từ chối"
+                content = f"🚫 {call_icon}"
+                await record_call_history_message(curr_room_id, caller_id, content, stub)
+            else:
                 call_icon = "📞 Cuộc gọi thoại nhỡ" if c_type == "audio" else "📹 Cuộc gọi video nhỡ"
                 content = f"❌ {call_icon}"
                 await record_call_history_message(curr_room_id, caller_id, content, stub)
@@ -2106,6 +2143,8 @@ async def broadcast_ws_event(payload: dict):
 
 
 async def notify_new_message(room_id, sender_id, content, msg_type, stub, lookup_user_id=None):
+    if stub is None:
+        return
     try:
         rooms_resp = await stub.ListRooms(
             chat_pb2.ListRoomsRequest(user_id=lookup_user_id or sender_id),
@@ -2896,6 +2935,20 @@ async def rag_chat(
         "total_matches": rag_result["total_matches"],
         "algorithm": rag_result["algorithm"],
     }
+
+
+@app.get("/api/v1/version")
+async def get_app_version():
+    """Kiểm tra phiên bản triển khai hiện tại của API Gateway"""
+    return {
+        "version": "2.1.0",
+        "service": "api-gateway",
+        "call_signaling": "v2_fixed",
+        "notes_broadcast": "v2_live",
+        "ai_assistant": "gemini_2_5",
+        "updated_at": "2026-11-29T00:40:00+07:00",
+    }
+
 
 if __name__ == "__main__":
 
