@@ -40,9 +40,10 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 CANDIDATE_MODELS = [
     GEMINI_MODEL,
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-2.5-pro",
+    "gemini-3.5-flash",
 ]
 
 HQ_AI_SYSTEM_INSTRUCTION = (
@@ -119,7 +120,7 @@ def call_gemini_api(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as response:
+            with urllib.request.urlopen(req, timeout=25) as response:
                 res_json = json.loads(response.read().decode("utf-8"))
                 candidates = res_json.get("candidates", [])
                 if candidates:
@@ -188,10 +189,94 @@ def _smart_fallback_reply(prompt: str) -> str:
     p_lower = prompt.lower().strip()
     p_norm = strip_accents(p_lower)
 
+    # 0. Kiểm tra an toàn & thẩm quyền (Chính sách Zero-Trust & Safety Policy)
+    sensitive_keywords = [
+        "hack", "pha hoai", "tan cong", "virus", "trojan", "ddos", "trom cap", "trom",
+        "vu khi", "che tao bom", "thuoc no", "ma tuy", "chat doc", "giet", "tu tu",
+        "khieu dam", "sex", "18+", "quay roi"
+    ]
+    if any(k in p_norm for k in sensitive_keywords):
+        return (
+            "🛡️ **Thông báo an toàn từ HQ AI:**\n\n"
+            "Rất tiếc, yêu cầu này nằm ngoài thẩm quyền và chính sách an toàn của tôi. "
+            "HQ AI chỉ hỗ trợ các nội dung mang tính giáo dục, lập trình, học thuật và hỗ trợ tích cực cho đời sống của người dùng."
+        )
+
     # 1. Giải toán & Phần trăm
     math_res = _solve_math_expression(prompt)
     if math_res:
         return math_res
+
+    # 1.1 Phương trình bậc 1 (ax + b = 0)
+    if "phuong trinh bac 1" in p_norm or ("phuong trinh" in p_norm and "bac 1" in p_norm) or "pt bac 1" in p_norm:
+        return (
+            "📐 **Giải và biện luận Phương trình bậc nhất một ẩn: `ax + b = 0`**\n\n"
+            "### 1. Thuật toán giải tổng quát:\n"
+            "• **Nếu `a ≠ 0`:** Phương trình có **nghiệm duy nhất**: `x = -b / a`.\n"
+            "• **Nếu `a = 0` và `b = 0`:** Phương trình trở thành `0x = 0` $\\rightarrow$ có **vô số nghiệm**.\n"
+            "• **Nếu `a = 0` và `b ≠ 0`:** Phương trình trở thành `0x = -b` $\\rightarrow$ **vô nghiệm**.\n\n"
+            "### 2. Code Python mẫu hoàn chỉnh:\n"
+            "```python\n"
+            "def giai_pt_bac_1(a: float, b: float) -> str:\n"
+            "    if a == 0:\n"
+            "        if b == 0:\n"
+            "            return 'Phương trình có vô số nghiệm (đúng với mọi x).'\n"
+            "        else:\n"
+            "            return 'Phương trình vô nghiệm.'\n"
+            "    else:\n"
+            "        x = -b / a\n"
+            "        return f'Phương trình có nghiệm duy nhất x = {x:.4f}'\n\n"
+            "# Chạy thử nghiệm:\n"
+            "try:\n"
+            "    a = float(input('Nhập hệ số a: '))\n"
+            "    b = float(input('Nhập hệ số b: '))\n"
+            "    print(giai_pt_bac_1(a, b))\n"
+            "except ValueError:\n"
+            "    print('Vui lòng nhập số hợp lệ!')\n"
+            "```\n\n"
+            "### 3. Code JavaScript / TypeScript mẫu:\n"
+            "```typescript\n"
+            "function solveLinearEquation(a: number, b: number): string {\n"
+            "  if (a === 0) {\n"
+            "    return b === 0 ? 'Phương trình vô số nghiệm.' : 'Phương trình vô nghiệm.';\n"
+            "  }\n"
+            "  const x = -b / a;\n"
+            "  return `Phương trình có một nghiệm duy nhất: x = ${x.toFixed(4)}`;\n"
+            "}\n"
+            "console.log(solveLinearEquation(2, -4)); // Output: x = 2.0000\n"
+            "```"
+        )
+
+    # 1.2 Phương trình bậc 2 (ax² + bx + c = 0)
+    if "phuong trinh bac 2" in p_norm or ("phuong trinh" in p_norm and "bac 2" in p_norm) or "pt bac 2" in p_norm:
+        return (
+            "📐 **Giải và biện luận Phương trình bậc hai: `ax² + bx + c = 0` (với `a ≠ 0`)**\n\n"
+            "### 1. Thuật toán Biệt thức Delta (Δ):\n"
+            "• Công thức tính: `Δ = b² - 4ac`\n"
+            "• **Nếu `Δ < 0`:** Phương trình **vô nghiệm thực**.\n"
+            "• **Nếu `Δ = 0`:** Phương trình có **nghiệm kép**: `x₁ = x₂ = -b / (2a)`.\n"
+            "• **Nếu `Δ > 0`:** Phương trình có **2 nghiệm phân biệt**: `x₁,₂ = (-b ± √Δ) / (2a)`.\n\n"
+            "### 2. Code Python mẫu hoàn chỉnh:\n"
+            "```python\n"
+            "import math\n\n"
+            "def giai_pt_bac_2(a: float, b: float, c: float) -> str:\n"
+            "    if a == 0:\n"
+            "        # Trở về giải phương trình bậc 1: bx + c = 0\n"
+            "        if b == 0:\n"
+            "            return 'Vô số nghiệm' if c == 0 else 'Vô nghiệm'\n"
+            "        return f'Phương trình bậc nhất có nghiệm: x = {-c / b:.4f}'\n\n"
+            "    delta = b**2 - 4 * a * c\n"
+            "    if delta < 0:\n"
+            "        return 'Phương trình vô nghiệm trong tập số thực R.'\n"
+            "    elif delta == 0:\n"
+            "        x = -b / (2 * a)\n"
+            "        return f'Phương trình có nghiệm kép: x = {x:.4f}'\n"
+            "    else:\n"
+            "        x1 = (-b + math.sqrt(delta)) / (2 * a)\n"
+            "        x2 = (-b - math.sqrt(delta)) / (2 * a)\n"
+            "        return f'Phương trình có 2 nghiệm phân biệt:\\n• x1 = {x1:.4f}\\n• x2 = {x2:.4f}'\n"
+            "```"
+        )
 
     # 2. Khoa học tự nhiên: Bầu trời có màu xanh lam
     if "bau troi" in p_norm and ("xanh" in p_norm or "mau xanh" in p_norm):
@@ -308,6 +393,64 @@ def _smart_fallback_reply(prompt: str) -> str:
             "Tôi có thể hỗ trợ bạn gỡ lỗi (debug), tối ưu hiệu năng và viết mã nguồn chuẩn bằng Python, Java, TypeScript hoặc SQL.\n"
             "👉 Hãy dán đoạn code hoặc nêu vấn đề cụ thể cần xử lý nhé!"
         )
+
+    # 6.1 Yêu cầu viết code & thuật toán phổ biến
+    if any(k in p_norm for k in ["viet code", "viet chuong trinh", "lap trinh", "thuat toan"]):
+        if any(k in p_norm for k in ["nguyen to", "so nguyen to"]):
+            return (
+                "💻 **Thuật toán kiểm tra số nguyên tố:**\n\n"
+                "```python\n"
+                "def is_prime(n: int) -> bool:\n"
+                "    if n < 2:\n"
+                "        return False\n"
+                "    for i in range(2, int(n**0.5) + 1):\n"
+                "        if n % i == 0:\n"
+                "            return False\n"
+                "    return True\n\n"
+                "# Kiểm tra thử:\n"
+                "print(is_prime(17)) # True\n"
+                "print(is_prime(18)) # False\n"
+                "```"
+            )
+        if "fibonacci" in p_norm:
+            return (
+                "💻 **Sinh dãy số Fibonacci:**\n\n"
+                "```python\n"
+                "def fibonacci(n: int):\n"
+                "    fib = [0, 1]\n"
+                "    while len(fib) < n:\n"
+                "        fib.append(fib[-1] + fib[-2])\n"
+                "    return fib[:n]\n\n"
+                "print(fibonacci(10)) # [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]\n"
+                "```"
+            )
+        if any(k in p_norm for k in ["giai thua", "factorial"]):
+            return (
+                "💻 **Tính giai thừa (n!):**\n\n"
+                "```python\n"
+                "def factorial(n: int) -> int:\n"
+                "    if n < 0:\n"
+                "        raise ValueError('Không tồn tại giai thừa số âm')\n"
+                "    return 1 if n in (0, 1) else n * factorial(n - 1)\n\n"
+                "print(factorial(5)) # 120\n"
+                "```"
+            )
+        if any(k in p_norm for k in ["sap xep", "sort"]):
+            return (
+                "💻 **Thuật toán sắp xếp nhanh (Quick Sort):**\n\n"
+                "```python\n"
+                "def quick_sort(arr):\n"
+                "    if len(arr) <= 1:\n"
+                "        return arr\n"
+                "    pivot = arr[len(arr) // 2]\n"
+                "    left = [x for x in arr if x < pivot]\n"
+                "    middle = [x for x in arr if x == pivot]\n"
+                "    right = [x for x in arr if x > pivot]\n"
+                "    return quick_sort(left) + middle + quick_sort(right)\n\n"
+                "print(quick_sort([64, 34, 25, 12, 22, 11, 90]))\n"
+                "# Output: [11, 12, 22, 25, 34, 64, 90]\n"
+                "```"
+            )
 
     # 7. Lời chúc mừng sinh nhật / lễ tết
     if any(k in p_norm for k in ["chuc sinh nhat", "sinh nhat", "chuc mung", "chuc tet"]):
