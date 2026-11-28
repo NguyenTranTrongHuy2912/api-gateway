@@ -1769,6 +1769,7 @@ user_last_seen: dict[str, int] = {}
 user_push_tokens: dict[str, str] = {}
 active_calls: dict[str, dict] = {}
 pending_call_offers: dict[str, str] = {}
+active_user_notes: dict[str, dict] = {}
 
 
 async def send_ws_to_user(target_user_id: str, payload: dict) -> bool:
@@ -2065,13 +2066,29 @@ async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stu
             })
 
     elif msg_type == "USER_NOTE_BROADCAST":
+        note_text = (data.get("note") or "").strip()
+        expires_at = data.get("expires_at") or int((time.time() + 60) * 1000)
+
+        if note_text:
+            note_payload = {
+                "user_id": sender_user_id,
+                "display_name": data.get("display_name", ""),
+                "note": note_text,
+                "created_at": data.get("created_at") or int(time.time() * 1000),
+                "expires_at": expires_at,
+            }
+            active_user_notes[sender_user_id] = note_payload
+        else:
+            active_user_notes.pop(sender_user_id, None)
+            note_payload = {
+                "user_id": sender_user_id,
+                "note": "",
+                "expires_at": 0,
+            }
+
         asyncio.create_task(broadcast_ws_event({
             "type": "USER_NOTE_BROADCAST",
-            "user_id": sender_user_id,
-            "display_name": data.get("display_name", ""),
-            "note": data.get("note", ""),
-            "created_at": data.get("created_at"),
-            "expires_at": data.get("expires_at"),
+            **note_payload,
         }))
 
 
@@ -2193,6 +2210,19 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(default="")):
         await websocket.send_json({
             "type": "INITIAL_PRESENCE",
             "online_user_ids": online_friends,
+        })
+    except Exception:
+        pass
+
+    # Gửi danh sách ghi chú suy nghĩ (Thought Notes) còn hiệu lực cho client vừa kết nối
+    now_ms = int(time.time() * 1000)
+    for uid in list(active_user_notes.keys()):
+        if active_user_notes[uid].get("expires_at", 0) <= now_ms:
+            del active_user_notes[uid]
+    try:
+        await websocket.send_json({
+            "type": "INITIAL_NOTES",
+            "notes": list(active_user_notes.values()),
         })
     except Exception:
         pass
