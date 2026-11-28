@@ -1786,6 +1786,72 @@ async def send_ws_to_user(target_user_id: str, payload: dict) -> bool:
     return delivered
 
 
+async def send_expo_push(target_user_ids: list[str], title: str, body: str, data: dict = None):
+    """Gửi push notification qua Expo Push API (đọc token từ RAM và fallback từ MongoDB)"""
+    if not target_user_ids:
+        return
+
+    token_set = set()
+    missing_uids = []
+
+    for uid in target_user_ids:
+        t = user_push_tokens.get(uid)
+        if t and t.startswith("ExponentPushToken"):
+            token_set.add(t)
+        else:
+            missing_uids.append(uid)
+
+    # Nếu RAM chưa có (do server vừa restart), lấy lại từ MongoDB
+    if missing_uids and mongo_db is not None:
+        try:
+            docs = mongo_db["users"].find(
+                {"_id": {"$in": missing_uids}, "push_token": {"$exists": True, "$ne": ""}},
+                {"_id": 1, "push_token": 1},
+            )
+            for d in docs:
+                t = d.get("push_token", "")
+                if t.startswith("ExponentPushToken"):
+                    user_push_tokens[d["_id"]] = t
+                    token_set.add(t)
+        except Exception as e:
+            log.warning("Could not load push tokens from Mongo: %s", e)
+
+    if not token_set:
+        return
+
+    messages = [
+        {
+            "to": token,
+            "sound": "default",
+            "title": title,
+            "body": body,
+            "data": data or {},
+            "priority": "high",
+            "channelId": "chat-messages",
+        }
+        for token in token_set
+    ]
+
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            "https://exp.host/--/api/v2/push/send",
+            data=json.dumps(messages).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+            },
+            method="POST",
+        )
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=5).read())
+    except Exception as e:
+        log.warning("Failed to send Expo push notification: %s", e)
+
+send_push_notification = send_expo_push
+
+
 async def record_call_history_message(room_id: str, sender_id: str, content: str, stub):
     """Ghi lại lịch sử cuộc gọi qua Java gRPC để đồng bộ cả lịch sử phòng chat và WebSocket"""
     now_ms = int(time.time() * 1000)
@@ -2020,70 +2086,6 @@ async def broadcast_ws_event(payload: dict):
             await ws.send_json(payload)
         except Exception:
             pass
-
-
-async def send_expo_push(target_user_ids: list[str], title: str, body: str, data: dict = None):
-    """Gửi push notification qua Expo Push API (đọc token từ RAM và fallback từ MongoDB)"""
-    if not target_user_ids:
-        return
-
-    token_set = set()
-    missing_uids = []
-
-    for uid in target_user_ids:
-        t = user_push_tokens.get(uid)
-        if t and t.startswith("ExponentPushToken"):
-            token_set.add(t)
-        else:
-            missing_uids.append(uid)
-
-    # Nếu RAM chưa có (do server vừa restart), lấy lại từ MongoDB
-    if missing_uids and mongo_db is not None:
-        try:
-            docs = mongo_db["users"].find(
-                {"_id": {"$in": missing_uids}, "push_token": {"$exists": True, "$ne": ""}},
-                {"_id": 1, "push_token": 1},
-            )
-            for d in docs:
-                t = d.get("push_token", "")
-                if t.startswith("ExponentPushToken"):
-                    user_push_tokens[d["_id"]] = t
-                    token_set.add(t)
-        except Exception as e:
-            log.warning("Could not load push tokens from Mongo: %s", e)
-
-    if not token_set:
-        return
-
-    messages = [
-        {
-            "to": token,
-            "sound": "default",
-            "title": title,
-            "body": body,
-            "data": data or {},
-            "priority": "high",
-            "channelId": "chat-messages",
-        }
-        for token in token_set
-    ]
-
-    try:
-        import urllib.request
-        req = urllib.request.Request(
-            "https://exp.host/--/api/v2/push/send",
-            data=json.dumps(messages).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Accept-Encoding": "gzip, deflate",
-            },
-            method="POST",
-        )
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=5).read())
-    except Exception as e:
-        log.warning("Failed to send Expo push notification: %s", e)
 
 
 async def notify_new_message(room_id, sender_id, content, msg_type, stub, lookup_user_id=None):

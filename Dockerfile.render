@@ -17,9 +17,8 @@ ARG JAVA_REPO_REF=main
 WORKDIR /build
 RUN git clone --depth 1 --branch "${JAVA_REPO_REF}" "${JAVA_REPO_URL}" .
 
-RUN mvn -B -q dependency:resolve
-RUN mvn -B -q package -DskipTests \
- && mvn -B -q dependency:copy-dependencies -DoutputDirectory=target/lib -DincludeScope=runtime
+RUN mvn -B dependency:resolve dependency:resolve-plugins
+RUN mvn -B --errors package -DskipTests
 
 # ---------- Stage 2: Python gateway + Java runtime ----------
 FROM python:3.12-slim
