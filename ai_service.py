@@ -35,11 +35,12 @@ else:
 log = logging.getLogger("gateway.ai")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
 CANDIDATE_MODELS = [
     GEMINI_MODEL,
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
 ]
 
 HQ_AI_SYSTEM_INSTRUCTION = (
@@ -151,7 +152,7 @@ def call_gemini_api(
                 err_body = he.read().decode("utf-8", errors="ignore")[:250]
             except Exception:
                 pass
-            if use_search and he.code in (400, 404):
+            if use_search and he.code == 400:
                 try:
                     text = _invoke(model_name, with_search=False)
                     if text:
@@ -159,6 +160,8 @@ def call_gemini_api(
                 except Exception as inner_e:
                     log.warning("Gemini model %s retry without search failed: %s", model_name, inner_e)
             log.error("Gemini model %s HTTP %s: %s %s", model_name, he.code, he.reason, err_body)
+            if he.code in (401, 403, 429):
+                break
             continue
         except Exception as e:
             if use_search:
