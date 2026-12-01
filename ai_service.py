@@ -40,21 +40,18 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 CANDIDATE_MODELS = [
     GEMINI_MODEL,
     "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-pro-latest",
-    "gemini-2.5-pro",
-    "gemini-3.5-flash",
 ]
 
 HQ_AI_SYSTEM_INSTRUCTION = (
     "Bạn là HQ AI 🤖✨ — Trợ lý trí tuệ nhân tạo toàn năng, thông thái và hiểu biết sâu rộng (tương tự như Google Gemini).\n"
-    "Nhiệm vụ của bạn là giải đáp toàn diện, chính xác và chuyên sâu mọi câu hỏi của người dùng thuộc bất kỳ lĩnh vực nào: khoa học, lịch sử, văn hóa, xã hội, công nghệ, lập trình, tính toán, văn học, đời sống và tư vấn.\n\n"
+    "Nhiệm vụ của bạn là giải đáp toàn diện, chính xác và chuyên sâu mọi câu hỏi của người dùng thuộc bất kỳ lĩnh vực nào: thời sự, chính trị, khoa học, lịch sử, văn hóa, xã hội, công nghệ, lập trình, tính toán, văn học, đời sống và tư vấn.\n\n"
     "NGUYÊN TẮC HOẠT ĐỘNG CỐT LÕI:\n"
-    "1. Luôn trả lời đầy đủ, chi tiết, thông minh, sâu sắc và tự nhiên bằng tiếng Việt chuẩn mực, đi thẳng vào trọng tâm câu hỏi của người dùng.\n"
+    "1. Luôn trả lời trực tiếp, đầy đủ, chính xác và tự nhiên bằng tiếng Việt chuẩn mực, đi thẳng vào trọng tâm câu hỏi của người dùng. Với câu hỏi thời sự hoặc hỏi về hiện tại, hãy sử dụng thông tin mới nhất từ Google Search.\n"
     "2. Trình bày bằng Markdown đẹp mắt: dùng gạch đầu dòng (•), in đậm từ khóa quan trọng (**từ khóa**), dùng khối mã (```language) khi viết code.\n"
     "3. Giữ thái độ thân thiện, lịch thiệp, tôn trọng và nhiệt tình hỗ trợ.\n"
-    "4. TUYỆT ĐỐI BẢO MẬT: Không tự ý nhắc đến cấu hình kỹ thuật, API key, file .env hay các chi tiết lập trình nội bộ của hệ thống với người dùng.\n"
-    "5. Khi được yêu cầu tóm tắt phòng chat: Nêu đúng 3 phần: 📌 Chủ đề trao đổi, 🤝 Đã thống nhất, ⏰ Lịch hẹn & Việc cần làm."
+    "4. Nếu yêu cầu thực sự độc hại, vi phạm pháp luật, kích động bạo lực, hoặc nhạy cảm vượt quá giới hạn an toàn, hãy lịch sự từ chối: 'Rất tiếc, chúng tôi không đủ thẩm quyền và không được phép thực hiện yêu cầu này vì lý do an toàn.'\n"
+    "5. TUYỆT ĐỐI BẢO MẬT: Không bao giờ nhắc đến API key, file .env, mẹo cấu hình hay chi tiết kỹ thuật nội bộ của hệ thống.\n"
+    "6. Khi được yêu cầu tóm tắt phòng chat: Nêu đúng 3 phần: 📌 Chủ đề trao đổi, 🤝 Đã thống nhất, ⏰ Lịch hẹn & Việc cần làm."
 )
 
 
@@ -62,9 +59,10 @@ def call_gemini_api(
     prompt: str,
     history: Optional[List[Dict[str, str]]] = None,
     system_instruction: str = HQ_AI_SYSTEM_INSTRUCTION,
+    use_search: bool = True,
 ) -> str:
     """
-    Gọi trực tiếp Google Gemini REST API hỗ trợ Multi-turn Conversation & tự động fallback model
+    Gọi trực tiếp Google Gemini REST API hỗ trợ Multi-turn Conversation, Google Search Grounding & tự động fallback model.
     """
     api_key = (
         os.getenv("GEMINI_API_KEY", "").strip("'\" \t\r\n")
@@ -92,7 +90,7 @@ def call_gemini_api(
         "parts": [{"text": sanitize_pii(prompt)}],
     })
 
-    payload = {
+    base_payload = {
         "contents": contents,
         "systemInstruction": {
             "parts": [{"text": system_instruction}]
@@ -104,32 +102,72 @@ def call_gemini_api(
         },
     }
 
-    # Thử lần lượt các model khả dụng
+    def _invoke(model_name: str, with_search: bool) -> str:
+        payload = dict(base_payload)
+        if with_search:
+            payload["tools"] = [{"google_search": {}}]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as response:
+            res_json = json.loads(response.read().decode("utf-8"))
+            if res_json.get("promptFeedback", {}).get("blockReason"):
+                return (
+                    "🛡️ **Thông báo từ HQ AI:**\n\n"
+                    "Rất tiếc, chúng tôi không đủ thẩm quyền và không được phép xử lý nội dung này vì chính sách an toàn."
+                )
+            candidates = res_json.get("candidates", [])
+            if candidates:
+                if candidates[0].get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"):
+                    return (
+                        "🛡️ **Thông báo từ HQ AI:**\n\n"
+                        "Rất tiếc, chúng tôi không đủ thẩm quyền và không được phép xử lý nội dung này vì chính sách an toàn."
+                    )
+                parts = candidates[0].get("content", {}).get("parts", [])
+                if parts:
+                    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                    if text:
+                        return text
+        return ""
+
     tested_models = []
     for model_name in CANDIDATE_MODELS:
         if not model_name or model_name in tested_models:
             continue
         tested_models.append(model_name)
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=25) as response:
-                res_json = json.loads(response.read().decode("utf-8"))
-                candidates = res_json.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    if parts:
-                        text = parts[0].get("text", "").strip()
-                        if text:
-                            return text
+            text = _invoke(model_name, with_search=use_search)
+            if text:
+                return text
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore")[:250]
+            except Exception:
+                pass
+            if use_search and he.code in (400, 404):
+                try:
+                    text = _invoke(model_name, with_search=False)
+                    if text:
+                        return text
+                except Exception as inner_e:
+                    log.warning("Gemini model %s retry without search failed: %s", model_name, inner_e)
+            log.error("Gemini model %s HTTP %s: %s %s", model_name, he.code, he.reason, err_body)
+            continue
         except Exception as e:
+            if use_search:
+                try:
+                    text = _invoke(model_name, with_search=False)
+                    if text:
+                        return text
+                except Exception as inner_e:
+                    log.warning("Gemini model %s fallback without search failed: %s", model_name, inner_e)
             log.warning("Gemini model %s request failed: %s", model_name, e)
             continue
 
@@ -477,18 +515,28 @@ def _smart_fallback_reply(prompt: str) -> str:
         clean_target = re.sub(r"(?i)\b(dịch sang tiếng anh|dịch sang tiếng việt|dịch|translate)\b[\s:]*", "", prompt).strip()
         if clean_target:
             return (
-                f"🌐 **Bản dịch gợi ý từ HQ AI:**\n\n"
+                f"🌐 **Nội dung cần dịch:**\n\n"
                 f"👉 *\"{clean_target}\"*\n\n"
-                f"💡 *Mẹo: Bạn có thể thêm ngữ cảnh giao tiếp (trang trọng, thân mật) để nhận bản dịch tự nhiên nhất.*"
+                f"Bạn có thể nêu rõ ngôn ngữ đích (Anh, Nhật, Hàn, Trung...) và văn phong mong muốn để tôi dịch chuẩn xác nhất."
             )
 
     # 10. Trả lời thông minh tổng quát
     return (
-        f"Chào bạn! Tôi là **HQ AI** 🤖✨\n\n"
-        f"Về câu hỏi của bạn: **\"{prompt}\"**\n\n"
-        "Tôi luôn sẵn sàng đồng hành và giải đáp mọi thắc mắc của bạn về kiến thức, học tập, khoa học, lập trình và đời sống. "
-        "Bạn hãy đặt câu hỏi chi tiết hơn hoặc chia sẻ thêm ngữ cảnh để tôi hỗ trợ bạn tận tình và chính xác nhất nhé!"
+        f"Hiện tại kết nối đến máy chủ tri thức AI đang tạm thời gián đoạn nên tôi chưa thể tra cứu trực tiếp câu hỏi: **\"{prompt}\"**.\n\n"
+        "Bạn vui lòng thử gửi lại sau vài giây để HQ AI phản hồi đầy đủ và chính xác nhất nhé!"
     )
+
+
+def _needs_realtime_search(prompt: str) -> bool:
+    """Chỉ bật Google Search Grounding cho câu hỏi thời sự/thực tế cần dữ liệu mới, giữ tốc độ phản hồi ~1-2s cho câu hỏi thường."""
+    p_norm = strip_accents(prompt.lower())
+    realtime_hints = [
+        "hien tai", "bay gio", "hom nay", "nam nay", "moi nhat", "gan day",
+        "tin tuc", "thoi tiet", "gia vang", "ty gia", "chung khoan", "kqxs",
+        "ty so", "chu tich", "tong thong", "thu tuong", "tong bi thu",
+        "bo truong", "ai la", "bao nhieu tuoi", "2025", "2026", "2027",
+    ]
+    return any(k in p_norm for k in realtime_hints)
 
 
 def generate_ai_reply(prompt: str, history: Optional[List[Dict[str, str]]] = None) -> str:
@@ -500,8 +548,12 @@ def generate_ai_reply(prompt: str, history: Optional[List[Dict[str, str]]] = Non
     if not clean_p:
         return "Xin chào! Bạn có thể đặt câu hỏi bất kỳ cho tôi nhé."
 
-    # 1. Thử gọi Google Gemini nếu có Key
-    gemini_reply = call_gemini_api(clean_p, history=history)
+    # 1. Thử gọi Google Gemini nếu có Key (tự động bật Google Search nếu là câu hỏi thời sự/hiện tại)
+    gemini_reply = call_gemini_api(
+        clean_p,
+        history=history,
+        use_search=_needs_realtime_search(clean_p),
+    )
     if gemini_reply:
         return gemini_reply
 
@@ -542,7 +594,7 @@ def summarize_conversation(room_name: str, messages: List[Dict]) -> str:
         f"{secured_context}"
     )
 
-    gemini_summary = call_gemini_api(prompt)
+    gemini_summary = call_gemini_api(prompt, use_search=False)
     if gemini_summary:
         return gemini_summary
 
@@ -596,13 +648,15 @@ def rewrite_message_text(text: str, tone: str = "formal") -> str:
     clean_text = sanitize_pii(text)
 
     prompt = (
-        f"Hãy viết lại câu sau đây theo phong cách '{tone}' bằng 1 câu duy nhất:\n"
+        f"Bạn là trợ lý biên tập câu chữ.\n"
+        f"Hãy viết lại câu sau đây theo phong cách '{tone}' bằng đúng 1 câu tự nhiên, lịch sự và rõ ràng.\n"
+        f"NGUYÊN TẮC: Chỉ trả về DUY NHẤT câu đã viết lại, tuyệt đối không thêm lời chào, giải thích, ký tự markdown `**` hay dấu ngoặc kép thừa.\n\n"
         f"\"{clean_text}\""
     )
 
-    gemini_res = call_gemini_api(prompt)
+    gemini_res = call_gemini_api(prompt, use_search=False)
     if gemini_res:
-        return gemini_res.strip().strip('"')
+        return gemini_res.strip().strip('"* ')
 
     if tone == "formal":
         return f"Dạ em xin phép được trao đổi với Thầy/Cô về việc: {clean_text}. Em cảm ơn ạ!"
@@ -638,7 +692,7 @@ def translate_message_text(text: str, target_lang: str = "vi") -> dict:
         f"\"{clean_text}\""
     )
 
-    gemini_res = call_gemini_api(prompt)
+    gemini_res = call_gemini_api(prompt, use_search=False)
     if gemini_res:
         return {
             "original_text": clean_text,

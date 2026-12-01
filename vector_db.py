@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -28,17 +29,26 @@ def calculate_cosine_similarity(v1: list[float], v2: list[float]) -> float:
     return float(dot / (norm1 * norm2))
 
 
+def _strip_vn(text: str) -> str:
+    nfd = unicodedata.normalize("NFD", text.lower().replace("đ", "d").replace("Đ", "d"))
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
 def generate_local_embedding(text: str) -> list[float]:
     """
     Thuật toán Vector Space Model (TF-IDF + Subword Hashing)
     Biến đổi chuỗi văn bản thành Dense Vector 128 chiều có chuẩn L2 = 1.0.
+    Hỗ trợ đồng thời tiếng Việt có dấu và không dấu.
     """
+    folded = _strip_vn(text)
     tokens = re.findall(r"\w+", text.lower())
+    folded_tokens = re.findall(r"\w+", folded)
+    all_tokens = tokens + [ft for ft in folded_tokens if ft not in tokens]
     vec = [0.0] * DIM
-    if not tokens:
+    if not all_tokens:
         return vec
 
-    for tok in tokens:
+    for tok in all_tokens:
         # 1. Word-level hashing
         h = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16)
         idx = h % DIM
@@ -154,6 +164,9 @@ class MessageVectorDB:
                     "metadata": m,
                 }
                 changed = True
+            elif m.get("sender_name") and not self.documents[msg_id].get("metadata", {}).get("sender_name"):
+                self.documents[msg_id].setdefault("metadata", {})["sender_name"] = m["sender_name"]
+                changed = True
         if changed:
             self.save()
 
@@ -206,7 +219,15 @@ class MessageVectorDB:
 
         matched_docs = self.search(question, top_k=4, room_id=room_id, min_score=0.1)
 
-        if not matched_docs:
+        if not matched_docs and messages:
+            recent = [m for m in messages if (m.get("content") or "").strip()][-12:]
+            context_str = "\n".join(
+                [
+                    f"- [{m.get('sender_name', 'Thành viên')}]: \"{m.get('content', '').strip()}\""
+                    for m in recent
+                ]
+            ) or "Không tìm thấy tin nhắn liên quan trực tiếp trong phòng chat."
+        elif not matched_docs:
             context_str = "Không tìm thấy tin nhắn liên quan trực tiếp trong phòng chat."
         else:
             context_str = "\n".join(
@@ -227,7 +248,7 @@ class MessageVectorDB:
 
         from ai_service import call_gemini_api
 
-        ai_reply = call_gemini_api(rag_prompt)
+        ai_reply = call_gemini_api(rag_prompt, use_search=False)
         if not ai_reply:
             if matched_docs:
                 top_hit = matched_docs[0]

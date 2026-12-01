@@ -19,8 +19,9 @@ REGEX_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
 # Regex nhận diện OTP / Mã xác thực (4-6 chữ số liền nhau sau từ khóa otp/mã)
 REGEX_OTP = re.compile(r"(?i)\b(?:otp|mã xác thực|mã|code)[:\s]*([0-9]{4,6})\b")
 
-# Regex nhận diện Token / Password
-REGEX_SECRET = re.compile(r"(?i)\b(?:password|pass|matkhau|mật khẩu|token|jwt|secret)[:=\s]+([^\s,;]+)")
+# Regex nhận diện JWT thật (3 đoạn eyJ...) hoặc Token/Password gán trực tiếp sau dấu ':' hoặc '='
+REGEX_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+REGEX_SECRET = re.compile(r"(?i)\b(?:password|pass|matkhau|mật khẩu|token|jwt|secret)\s*[:=]\s*([^\s,;\"'`]{4,})")
 
 
 def sanitize_pii(text: str) -> str:
@@ -33,7 +34,8 @@ def sanitize_pii(text: str) -> str:
 
     sanitized = text
 
-    # 1. Ẩn Mật khẩu / Token
+    # 1. Ẩn JWT thật và Mật khẩu / Token gán sau dấu ':' hoặc '='
+    sanitized = REGEX_JWT.sub(r"[JWT_ĐÃ_ẨN]", sanitized)
     sanitized = REGEX_SECRET.sub(r"[THÔNG TIN BẢO MẬT ĐÃ ẨN]", sanitized)
 
     # 2. Ẩn Mã OTP

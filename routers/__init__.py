@@ -1,1 +1,1 @@
-# Routers package for API Gateway
+# FastAPI routers for API Gateway.

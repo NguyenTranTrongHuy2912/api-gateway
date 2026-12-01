@@ -1,40 +1,44 @@
-import logging
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
+
+import grpc
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-import grpc
 
 import chat_pb2
 from auth import get_current_user
+from core.config import GRPC_TIMEOUT, ROOM_TYPE_FROM_API, to_http_error
+from core.state import (
+    find_hidden_ids,
+    format_poll_response,
+    pinned_proto_to_dict,
+    poll_proto_to_dict,
+    room_to_dict,
+)
 
-log = logging.getLogger("gateway.rooms")
-router = APIRouter(prefix="/api/v1/rooms", tags=["Rooms"])
+router = APIRouter(prefix="/api/v1/rooms", tags=["rooms"])
 
-GRPC_TIMEOUT = 5.0
-
-ROOM_TYPE_TO_API = {
-    chat_pb2.ROOM_TYPE_DIRECT: "DIRECT",
-    chat_pb2.ROOM_TYPE_GROUP: "GROUP",
-}
-ROOM_TYPE_FROM_API = {
-    "DIRECT": chat_pb2.ROOM_TYPE_DIRECT,
-    "GROUP": chat_pb2.ROOM_TYPE_GROUP,
-}
 
 class CreateRoomBody(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    type: str = Field(pattern="^(DIRECT|GROUP)$")
+
+    type: Literal["DIRECT", "GROUP"]
     name: str = Field(default="", max_length=50)
-    member_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1, max_length=99)
+    member_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(
+        min_length=1, max_length=99
+    )
 
 
 class AddRoomMembersBody(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    member_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1, max_length=99)
+
+    member_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(
+        min_length=1, max_length=99
+    )
 
 
 class UpdateRoomNameBody(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
+
     name: str = Field(min_length=1, max_length=50)
 
 
@@ -42,20 +46,15 @@ class MarkReadBody(BaseModel):
     read_up_to_timestamp: int = Field(default=0, ge=0)
 
 
-def to_http_error(e: grpc.RpcError) -> HTTPException:
-    code = e.code()
-    mapping = {
-        grpc.StatusCode.INVALID_ARGUMENT: 400,
-        grpc.StatusCode.UNAUTHENTICATED: 401,
-        grpc.StatusCode.PERMISSION_DENIED: 403,
-        grpc.StatusCode.NOT_FOUND: 404,
-        grpc.StatusCode.ALREADY_EXISTS: 409,
-        grpc.StatusCode.RESOURCE_EXHAUSTED: 429,
-        grpc.StatusCode.UNAVAILABLE: 503,
-        grpc.StatusCode.DEADLINE_EXCEEDED: 504,
-    }
-    status = mapping.get(code, 500)
-    return HTTPException(status_code=status, detail=e.details() or "Lỗi xử lý phòng chat")
+class PinMessageBody(BaseModel):
+    message_id: str = Field(min_length=1, max_length=100)
+
+
+class CreatePollBody(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    options: list[str]
+    is_multiple_choice: bool = False
+    is_anonymous: bool = False
 
 
 @router.get("")
@@ -68,10 +67,8 @@ async def list_rooms(
             chat_pb2.ListRoomsRequest(user_id=user_id), timeout=GRPC_TIMEOUT
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
 
-    # Delegate formatting to helper from main
-    from main import room_to_dict
     return {"rooms": [room_to_dict(r) for r in resp.rooms]}
 
 
@@ -81,10 +78,8 @@ async def create_room(
     request: Request,
     user_id: str = Depends(get_current_user),
 ):
-    from main import find_hidden_ids, room_to_dict
     if find_hidden_ids(payload.member_ids, hide_admins=False):
         raise HTTPException(status_code=400, detail="Có người dùng không khả dụng.")
-
     try:
         resp = await request.app.state.stub.CreateRoom(
             chat_pb2.CreateRoomRequest(
@@ -96,7 +91,7 @@ async def create_room(
             timeout=GRPC_TIMEOUT,
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
 
     return room_to_dict(resp)
 
@@ -113,7 +108,7 @@ async def leave_room(
             timeout=GRPC_TIMEOUT,
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
     return {"ok": resp.is_success, "room_id": room_id, "message": resp.status_message}
 
 
@@ -124,7 +119,6 @@ async def add_room_members(
     request: Request,
     user_id: str = Depends(get_current_user),
 ):
-    from main import find_hidden_ids, room_to_dict
     if find_hidden_ids(payload.member_ids, hide_admins=False):
         raise HTTPException(status_code=400, detail="Có người dùng không khả dụng.")
     try:
@@ -137,7 +131,7 @@ async def add_room_members(
             timeout=GRPC_TIMEOUT,
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
     return {
         "ok": True,
         "room_id": room_id,
@@ -153,14 +147,13 @@ async def update_room_name(
     request: Request,
     user_id: str = Depends(get_current_user),
 ):
-    from main import room_to_dict
     try:
         resp = await request.app.state.stub.UpdateRoomName(
             chat_pb2.UpdateRoomNameRequest(user_id=user_id, room_id=room_id, name=payload.name),
             timeout=GRPC_TIMEOUT,
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
     return {
         "ok": True,
         "room_id": room_id,
@@ -186,6 +179,75 @@ async def mark_room_read(
             timeout=GRPC_TIMEOUT,
         )
     except grpc.RpcError as e:
-        raise to_http_error(e)
+        raise to_http_error(e, expose_details=True)
 
     return {"ok": True}
+
+
+@router.post("/{room_id}/polls")
+async def create_poll(
+    room_id: str,
+    body: CreatePollBody,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    """Tạo cuộc bình chọn mới trong phòng chat. Java ghi poll và tin nhắn cùng lúc."""
+    try:
+        resp = await request.app.state.stub.CreatePoll(
+            chat_pb2.CreatePollRequest(
+                user_id=user_id,
+                room_id=room_id,
+                question=body.question,
+                options=body.options,
+                is_multiple_choice=body.is_multiple_choice,
+                is_anonymous=body.is_anonymous,
+            ),
+            timeout=GRPC_TIMEOUT,
+        )
+    except grpc.RpcError as e:
+        raise to_http_error(e, expose_details=True)
+
+    formatted = format_poll_response(poll_proto_to_dict(resp.poll))
+    return {
+        "ok": True,
+        "poll_id": resp.poll.poll_id,
+        "message_id": resp.poll.message_id,
+        "poll": formatted,
+    }
+
+
+@router.post("/{room_id}/pin")
+async def pin_message(
+    room_id: str,
+    body: PinMessageBody,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    """Ghim tin nhắn quan trọng lên đầu phòng chat."""
+    try:
+        resp = await request.app.state.stub.PinMessage(
+            chat_pb2.PinMessageRequest(user_id=user_id, room_id=room_id, message_id=body.message_id),
+            timeout=GRPC_TIMEOUT,
+        )
+    except grpc.RpcError as e:
+        raise to_http_error(e, expose_details=True)
+
+    return {"ok": True, "room_id": room_id, "pinned_message": pinned_proto_to_dict(resp.pinned_message)}
+
+
+@router.delete("/{room_id}/pin")
+async def unpin_message(
+    room_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    """Bỏ ghim tin nhắn của phòng chat."""
+    try:
+        await request.app.state.stub.UnpinMessage(
+            chat_pb2.UnpinMessageRequest(user_id=user_id, room_id=room_id),
+            timeout=GRPC_TIMEOUT,
+        )
+    except grpc.RpcError as e:
+        raise to_http_error(e, expose_details=True)
+
+    return {"ok": True, "room_id": room_id, "pinned_message": None}

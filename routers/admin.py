@@ -1,41 +1,39 @@
-import logging
+import os
 import re
-import time
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal, Optional
+
 import grpc
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 import chat_pb2
-from auth import get_current_admin, set_user_role, revoke_user_tokens
+from auth import get_current_admin, set_user_role
+from core.config import GRPC_TIMEOUT, log, mongo_db, to_http_error
+from core.state import active_calls, active_user_connections, end_user_sessions
+from vector_db import vector_db
 
-log = logging.getLogger("gateway.admin")
-router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
+router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
-GRPC_TIMEOUT = 5.0
 
 class SetUserRoleBody(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    role: str = Field(min_length=4, max_length=10)
+    role: Literal["ADMIN", "USER"]
 
 
 class SetUserStatusBody(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
     is_active: bool
 
 
 class AdminRequestOtpBody(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    account: str = Field(min_length=3, max_length=254)
+    account: str
+    display_name: Optional[str] = ""
 
 
 class CreateUserAdminBody(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    account: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=6, max_length=64)
-    display_name: str = Field(min_length=1, max_length=50)
-    role: str = Field(default="USER", max_length=10)
-    otp_code: str = Field(min_length=6, max_length=6)
+    account: str
+    password: str
+    display_name: str
+    role: Literal["ADMIN", "USER"] = "USER"
+    otp_code: str = Field(min_length=1, max_length=10)
 
 
 @router.get("/stats")
@@ -48,8 +46,8 @@ async def get_admin_stats(
     total_active_users = 0
     total_rooms = 0
     total_messages = 0
+    grpc_connected = False
 
-    # 1. Ủy quyền trực tiếp qua Java gRPC Backend để lấy thống kê tập trung
     try:
         resp = await request.app.state.auth_stub.GetSystemStats(
             chat_pb2.GetSystemStatsRequest(), timeout=GRPC_TIMEOUT
@@ -59,65 +57,122 @@ async def get_admin_stats(
         total_active_users = resp.total_active_users
         total_rooms = resp.total_rooms
         total_messages = resp.total_messages
-    except Exception as grpc_err:
-        log.warning("gRPC GetSystemStats failed, fallback to Mongo: %s", grpc_err)
-        mongo_db = getattr(request.app.state, "mongo_db", None)
+        grpc_connected = True
+    except Exception as e:
+        log.warning("GetSystemStats gRPC call failed, fallback to mongo: %s", e)
         if mongo_db is not None:
             try:
                 total_users = mongo_db["users"].count_documents({})
                 total_admins = mongo_db["users"].count_documents({"role": "ADMIN"})
-                total_active_users = mongo_db["users"].count_documents({"is_active": {"$ne": False}})
+                total_active_users = mongo_db["users"].count_documents({"is_active": True})
                 total_rooms = mongo_db["rooms"].count_documents({})
                 total_messages = mongo_db["messages"].count_documents({})
-            except Exception as e:
-                log.error("Mongo stats fallback error: %s", e)
+            except Exception as me:
+                log.warning("Admin stats mongo count error: %s", me)
+
+    gemini_configured = bool(
+        os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+    )
 
     return {
+        "database": "MongoDB Atlas Cloud",
+        "status": "Online",
+        "system_status": "Healthy" if grpc_connected else "Degraded (Fallback)",
         "total_users": total_users,
         "total_admins": total_admins,
         "total_active_users": total_active_users,
         "total_rooms": total_rooms,
         "total_messages": total_messages,
+        "vector_indexed_messages": vector_db.count(),
+        "online_users_count": len(active_user_connections),
+        "active_calls_count": len(active_calls),
+        "gemini_configured": gemini_configured,
+        "grpc_connected": grpc_connected,
+        "admin_id": admin_id,
+        "system_role": "ADMIN",
     }
 
 
 @router.get("/users")
 async def get_admin_users(
-    request: Request,
     admin_id: str = Depends(get_current_admin),
     q: Optional[str] = Query(None),
+    role: Optional[Literal["ADMIN", "USER"]] = Query(None),
+    status_filter: Optional[Literal["active", "suspended"]] = Query(None, alias="status"),
 ):
-    mongo_db = getattr(request.app.state, "mongo_db", None)
     if mongo_db is None:
         return {"users": []}
 
-    query = {}
+    conditions = []
     if q and q.strip():
         search_term = re.escape(q.strip())
-        query = {
+        conditions.append({
             "$or": [
                 {"account": {"$regex": search_term, "$options": "i"}},
                 {"display_name": {"$regex": search_term, "$options": "i"}},
             ]
-        }
+        })
+    if role:
+        conditions.append({"role": role})
+    if status_filter == "active":
+        conditions.append({"is_active": True})
+    elif status_filter == "suspended":
+        conditions.append({"is_active": False})
 
-    try:
-        cursor = mongo_db["users"].find(query).sort("created_at", -1).limit(100)
-        users = []
-        for doc in cursor:
-            users.append({
-                "user_id": doc["_id"],
-                "account": doc.get("account", ""),
-                "display_name": doc.get("display_name", ""),
-                "role": doc.get("role", "USER"),
-                "is_active": doc.get("is_active", True),
-                "avatar_url": doc.get("avatar_url", ""),
-                "created_at": doc.get("created_at", 0),
-            })
-        return {"users": users}
-    except Exception as e:
-        log.error("Failed to query users from mongo: %s", e)
-        raise HTTPException(status_code=500, detail="Không thể truy vấn danh sách người dùng.")
+    query = {"$and": conditions} if conditions else {}
+    docs = mongo_db["users"].find(query, {"password_hash": 0}).sort("created_at", -1).limit(50)
+    users_list = []
+    for d in docs:
+        uid = d.get("_id", "")
+        users_list.append({
+            "user_id": uid,
+            "account": d.get("account", ""),
+            "display_name": d.get("display_name", ""),
+            "role": d.get("role", "USER"),
+            "is_active": d.get("is_active", True),
+            "avatar_url": d.get("avatar_url", ""),
+            "created_at": d.get("created_at", 0),
+            "is_online": uid in active_user_connections and len(active_user_connections[uid]) > 0,
+        })
+
+    return {"users": users_list}
+
+
+@router.get("/rooms")
+async def get_admin_rooms(
+    admin_id: str = Depends(get_current_admin),
+    q: Optional[str] = Query(None),
+    room_type: Optional[Literal["DIRECT", "GROUP"]] = Query(None, alias="type"),
+):
+    """Giám sát phòng chat theo metadata (bảo vệ quyền riêng tư, không đọc nội dung tin nhắn)."""
+    if mongo_db is None:
+        return {"rooms": []}
+
+    conditions = []
+    if q and q.strip():
+        search_term = re.escape(q.strip())
+        conditions.append({"name": {"$regex": search_term, "$options": "i"}})
+    if room_type:
+        conditions.append({"type": room_type})
+
+    query = {"$and": conditions} if conditions else {}
+    docs = mongo_db["rooms"].find(
+        query,
+        {"_id": 1, "name": 1, "type": 1, "member_ids": 1, "last_message_at": 1, "created_at": 1},
+    ).sort("last_message_at", -1).limit(50)
+
+    rooms_list = []
+    for d in docs:
+        rooms_list.append({
+            "room_id": str(d.get("_id", "")),
+            "name": d.get("name") or "Trò chuyện trực tiếp",
+            "type": d.get("type", "DIRECT"),
+            "member_count": len(d.get("member_ids") or []),
+            "last_message_at": d.get("last_message_at", 0),
+            "created_at": d.get("created_at", 0),
+        })
+
+    return {"rooms": rooms_list}
 
 
 @router.patch("/users/{target_user_id}/role")
@@ -129,15 +184,15 @@ async def update_user_role_admin(
     if body.role != "ADMIN":
         raise HTTPException(
             status_code=400,
-            detail="Vì lý do an toàn và bảo mật hệ thống, tài khoản Quản trị viên (ADMIN) không thể bị hạ cấp xuống USER."
+            detail="Vì lý do an toàn và bảo mật hệ thống, tài khoản Quản trị viên (ADMIN) không thể bị hạ cấp xuống USER.",
         )
 
     set_user_role(target_user_id, "ADMIN")
     return {
         "ok": True,
         "user_id": target_user_id,
-        "role": "ADMIN",
-        "message": "Nâng cấp quyền Quản trị viên thành công.",
+        "new_role": "ADMIN",
+        "updated_by": admin_id,
     }
 
 
@@ -151,15 +206,13 @@ async def update_user_status_admin(
     if target_user_id == admin_id and not body.is_active:
         raise HTTPException(status_code=400, detail="Không thể tự khóa tài khoản của chính mình.")
 
-    # 1. Ủy quyền qua Java gRPC Backend
     try:
         await request.app.state.auth_stub.SetUserActive(
             chat_pb2.SetUserActiveRequest(user_id=target_user_id, is_active=body.is_active),
             timeout=GRPC_TIMEOUT,
         )
-    except Exception as grpc_err:
-        log.warning("gRPC SetUserActive failed, fallback to Mongo: %s", grpc_err)
-        mongo_db = getattr(request.app.state, "mongo_db", None)
+    except Exception as e:
+        log.warning("SetUserActive gRPC call failed, fallback to mongo: %s", e)
         if mongo_db is not None:
             mongo_db["users"].update_one(
                 {"_id": target_user_id},
@@ -167,13 +220,30 @@ async def update_user_status_admin(
             )
 
     if not body.is_active:
-        revoke_user_tokens(target_user_id)
+        end_user_sessions(target_user_id)
 
     return {
         "ok": True,
         "user_id": target_user_id,
         "is_active": body.is_active,
-        "message": "Cập nhật trạng thái người dùng thành công.",
+        "updated_by": admin_id,
+    }
+
+
+@router.post("/users/{target_user_id}/force-logout")
+async def force_logout_user_admin(
+    target_user_id: str,
+    admin_id: str = Depends(get_current_admin),
+):
+    """Thu hồi toàn bộ token & ngắt kết nối realtime hiện tại của người dùng mà không khóa tài khoản."""
+    if target_user_id == admin_id:
+        raise HTTPException(status_code=400, detail="Không thể tự đăng xuất cưỡng bức chính mình.")
+
+    end_user_sessions(target_user_id)
+    return {
+        "ok": True,
+        "user_id": target_user_id,
+        "message": "Đã thu hồi phiên đăng nhập và ngắt kết nối của tài khoản này.",
     }
 
 
@@ -189,15 +259,21 @@ async def admin_request_otp(
 
     try:
         resp = await request.app.state.auth_stub.RequestOtp(
-            chat_pb2.RequestOtpRequest(account=account_clean, purpose=chat_pb2.OTP_REGISTER),
+            chat_pb2.RequestOtpRequest(
+                account=account_clean,
+                purpose=chat_pb2.OTP_PURPOSE_REGISTER,
+            ),
             timeout=GRPC_TIMEOUT,
         )
-        return {
-            "expires_in_seconds": resp.expires_in_seconds,
-            "resend_after_seconds": resp.resend_after_seconds,
-        }
     except grpc.RpcError as e:
-        raise HTTPException(status_code=400, detail=e.details() or "Không gửi được OTP")
+        raise to_http_error(e, expose_details=True)
+
+    return {
+        "expires_in_seconds": resp.expires_in_seconds,
+        "resend_after_seconds": resp.resend_after_seconds,
+        "email": account_clean,
+        "message": f"Mã xác thực OTP đã được gửi đến {account_clean}. Vui lòng kiểm tra hộp thư đến hoặc mục thư rác (Spam).",
+    }
 
 
 @router.post("/users")
@@ -226,21 +302,18 @@ async def create_user_admin(
             ),
             timeout=GRPC_TIMEOUT,
         )
+        if payload.role == "ADMIN":
+            set_user_role(resp.user_id, "ADMIN")
+        return {
+            "ok": True,
+            "user_id": resp.user_id,
+            "display_name": resp.display_name,
+            "account": account_clean,
+            "role": payload.role,
+            "message": "Đã xác thực OTP và tạo tài khoản người dùng thành công!",
+        }
     except grpc.RpcError as e:
-        raise HTTPException(status_code=400, detail=e.details() or "Tạo người dùng thất bại")
-
-    user_id = resp.user_id
-    role = payload.role.upper() if payload.role else "USER"
-    if role in ("ADMIN", "USER"):
-        set_user_role(user_id, role)
-
-    return {
-        "ok": True,
-        "user_id": user_id,
-        "account": account_clean,
-        "display_name": payload.display_name.strip(),
-        "role": role,
-    }
+        raise to_http_error(e, expose_details=True)
 
 
 @router.delete("/users/{target_user_id}")
@@ -258,10 +331,17 @@ async def delete_user_admin(
             timeout=GRPC_TIMEOUT,
         )
     except Exception as e:
-        log.warning("SetUserActive gRPC fallback: %s", e)
-        mongo_db = getattr(request.app.state, "mongo_db", None)
+        log.warning("SetUserActive gRPC call failed on delete, fallback to mongo: %s", e)
         if mongo_db is not None:
-            mongo_db["users"].update_one({"_id": target_user_id}, {"$set": {"is_active": False}})
+            mongo_db["users"].update_one(
+                {"_id": target_user_id},
+                {"$set": {"is_active": False}},
+            )
 
-    revoke_user_tokens(target_user_id)
-    return {"ok": True, "message": "Đã vô hiệu hóa tài khoản thành công."}
+    end_user_sessions(target_user_id)
+    return {
+        "ok": True,
+        "user_id": target_user_id,
+        "is_active": False,
+        "message": "Đã khóa tài khoản an toàn qua hệ thống.",
+    }
