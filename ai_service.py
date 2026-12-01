@@ -152,11 +152,20 @@ def call_gemini_api(
                 err_body = he.read().decode("utf-8", errors="ignore")[:250]
             except Exception:
                 pass
-            if use_search and he.code == 400:
+            if use_search and he.code in (400, 403, 404, 429):
                 try:
+                    log.warning(
+                        "Gemini model %s search grounding returned HTTP %s; retrying standard generation without search",
+                        model_name,
+                        he.code,
+                    )
                     text = _invoke(model_name, with_search=False)
                     if text:
                         return text
+                except urllib.error.HTTPError as inner_he:
+                    log.error("Gemini model %s without search HTTP %s: %s", model_name, inner_he.code, inner_he.reason)
+                    if inner_he.code in (401, 403, 429):
+                        break
                 except Exception as inner_e:
                     log.warning("Gemini model %s retry without search failed: %s", model_name, inner_e)
             log.error("Gemini model %s HTTP %s: %s %s", model_name, he.code, he.reason, err_body)
