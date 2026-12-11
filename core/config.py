@@ -27,10 +27,11 @@ CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET", "")
 CLOUDINARY_FOLDER = os.getenv("CLOUDINARY_FOLDER", "chatapp").strip("/")
 IMAGE_INCOMING_TRANSFORMATION = "c_limit,w_1600,h_1600"
 
-# LiveKit configuration
-LIVEKIT_URL = os.getenv("LIVEKIT_URL", "").strip()
+# LiveKit (media cuộc gọi). Đặt trong biến môi trường của gateway, KHÔNG đưa vào app.
+LIVEKIT_URL = os.getenv("LIVEKIT_URL", "").strip()  # ví dụ wss://ten-du-an.livekit.cloud
 LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "").strip()
 LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "").strip()
+LIVEKIT_TOKEN_TTL_SECONDS = int(os.getenv("LIVEKIT_TOKEN_TTL_SECONDS", "7200"))
 
 # MongoDB connection (used for admin, extra metadata, and resilient fallback)
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
