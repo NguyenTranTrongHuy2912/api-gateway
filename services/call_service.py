@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 import uuid
 
@@ -84,184 +85,268 @@ async def record_call_history_message(room_id: str, sender_id: str, content: str
         log.warning("Could not broadcast call history ws event: %s", ex)
 
 
+_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+RING_TIMEOUT_SECONDS = 45
+
+
+async def _get_room(stub, user_id: str, room_id: str):
+    """Trả về Room nếu user_id thuộc phòng room_id, ngược lại None (nguồn sự thật là Java backend)."""
+    if stub is None or not room_id:
+        return None
+    try:
+        resp = await stub.ListRooms(chat_pb2.ListRoomsRequest(user_id=user_id), timeout=GRPC_TIMEOUT)
+    except Exception as e:
+        log.warning("Call: cannot verify room membership: %s", e)
+        return None
+    return next((r for r in resp.rooms if r.room_id == room_id), None)
+
+
+def build_call_offer_payload(call_id: str, call: dict, receiver_id: str) -> dict:
+    """Payload CALL_OFFER gửi cho người nhận (dùng chung cho lúc gọi và lúc user kết nối WS muộn)."""
+    return {
+        "type": "CALL_OFFER",
+        "call_id": call_id,
+        "caller_id": call["caller_id"],
+        "caller_name": call["caller_name"],
+        "caller_avatar": call["caller_avatar"],
+        "receiver_id": receiver_id,
+        "room_id": call["room_id"],
+        "call_type": call["call_type"],
+        "is_group": call["is_group"],
+        "group_name": call["group_name"],
+        "timestamp": int(call["created_at"] * 1000),
+    }
+
+
+def _history_text(call: dict, outcome: str, duration: int = 0) -> str:
+    is_audio = call.get("call_type", "audio") == "audio"
+    if outcome == "completed":
+        mins, secs = divmod(max(duration, 0), 60)
+        return f"{'📞 Cuộc gọi thoại' if is_audio else '📹 Cuộc gọi video'} ({mins:02d}:{secs:02d})"
+    if outcome == "declined":
+        return f"🚫 {'Cuộc gọi thoại bị từ chối' if is_audio else 'Cuộc gọi video bị từ chối'}"
+    return f"❌ {'📞 Cuộc gọi thoại nhỡ' if is_audio else '📹 Cuộc gọi video nhỡ'}"
+
+
+def _clear_pending(call_id: str, call: dict) -> None:
+    for uid in call["invitees"]:
+        if pending_call_offers.get(uid) == call_id:
+            pending_call_offers.pop(uid, None)
+
+
+def _still_ringing(call: dict) -> set:
+    return call["invitees"] - call["joined"] - call["declined"]
+
+
+def _is_busy(user_id: str) -> bool:
+    for c in active_calls.values():
+        if user_id in c["joined"]:
+            return True
+    return False
+
+
+async def _finish_call(call_id: str, call: dict, sender_id: str, reason: str, outcome: str, duration: int, stub):
+    """Kết thúc cuộc gọi cho tất cả mọi người (trừ người vừa gửi), xoá khỏi bộ nhớ và ghi lịch sử."""
+    active_calls.pop(call_id, None)
+    _clear_pending(call_id, call)
+    notify = (call["joined"] | _still_ringing(call) | {call["caller_id"]}) - {sender_id}
+    for uid in notify:
+        await send_ws_to_user(uid, {
+            "type": "CALL_HANGUP",
+            "call_id": call_id,
+            "reason": reason,
+            "duration_seconds": duration,
+            "message": "Cuộc gọi đã kết thúc.",
+        })
+    if call.get("room_id"):
+        await record_call_history_message(
+            call["room_id"], call["caller_id"], _history_text(call, outcome, duration), stub
+        )
+
+
+async def _call_timeout_checker(call_id: str, stub):
+    await asyncio.sleep(RING_TIMEOUT_SECONDS)
+    call = active_calls.get(call_id)
+    if not call:
+        return
+    waiting = _still_ringing(call)
+    if call["status"] == "ringing":
+        # Không ai nhận máy
+        await _finish_call(call_id, call, "", "timeout", "missed", 0, stub)
+        return
+    # Gọi nhóm đã có người vào: những người chưa trả lời thì ngừng đổ chuông
+    for uid in waiting:
+        if pending_call_offers.get(uid) == call_id:
+            pending_call_offers.pop(uid, None)
+        call["declined"].add(uid)
+        await send_ws_to_user(uid, {"type": "CALL_HANGUP", "call_id": call_id, "reason": "timeout"})
+
+
+async def _handle_decline(call_id: str, call: dict, sender_id: str, stub, busy: bool = False):
+    call["declined"].add(sender_id)
+    if pending_call_offers.get(sender_id) == call_id:
+        pending_call_offers.pop(sender_id, None)
+    caller_id = call["caller_id"]
+    if not call["joined"] - {caller_id} and not _still_ringing(call):
+        # Mọi người đều từ chối / bận -> kết thúc
+        active_calls.pop(call_id, None)
+        _clear_pending(call_id, call)
+        if busy:
+            await send_ws_to_user(caller_id, {
+                "type": "CALL_BUSY", "call_id": call_id, "message": "Người dùng đang có cuộc gọi khác.",
+            })
+        else:
+            await send_ws_to_user(caller_id, {
+                "type": "CALL_HANGUP", "call_id": call_id, "reason": "declined",
+                "message": "Người nhận đã từ chối cuộc gọi.",
+            })
+        if call.get("room_id"):
+            await record_call_history_message(
+                call["room_id"], caller_id, _history_text(call, "declined"), stub
+            )
+
+
 async def handle_call_signal(ws: WebSocket, sender_user_id: str, data: dict, stub):
-    """Xử lý điều phối tín hiệu WebRTC (Signaling), Thought Notes và ghi nhận trạng thái cuộc gọi."""
+    """Điều phối tín hiệu cuộc gọi (đổ chuông / nhận / từ chối / cúp) và Thought Notes.
+
+    Media (hình, tiếng) đi qua LiveKit; gateway KHÔNG còn chuyển SDP/ICE. Mọi tín hiệu đều được
+    kiểm tra: người gửi phải là thành viên phòng chat, và chỉ người tham gia cuộc gọi mới được tác động tới nó.
+    """
     msg_type = data.get("type")
-    call_id = data.get("call_id") or str(uuid.uuid4())
-    receiver_id = data.get("receiver_id") or data.get("target_id")
-    room_id = data.get("room_id")
-    call_type = data.get("call_type", "audio")
+    call_id = data.get("call_id")
 
     if msg_type == "CALL_OFFER":
-        is_online = receiver_id in active_user_connections and len(active_user_connections[receiver_id]) > 0
-        caller_name = data.get("caller_name", "Người dùng")
+        room_id = data.get("room_id")
+        if not isinstance(call_id, str) or not _CALL_ID_RE.match(call_id):
+            await send_ws_to_user(sender_user_id, {"type": "CALL_HANGUP", "call_id": str(call_id), "reason": "invalid"})
+            return
+        if call_id in active_calls:
+            log.warning("Call %s already exists, ignoring duplicate offer", call_id)
+            return
 
-        active_calls[call_id] = {
+        room = await _get_room(stub, sender_user_id, room_id)
+        if room is None:
+            await send_ws_to_user(sender_user_id, {
+                "type": "CALL_HANGUP", "call_id": call_id, "reason": "forbidden",
+                "message": "Bạn không thuộc phòng chat này.",
+            })
+            return
+
+        invitees = {uid for uid in room.member_ids if uid != sender_user_id and uid != "hq_ai_bot"}
+        is_group = room.type == chat_pb2.ROOM_TYPE_GROUP
+        if not invitees:
+            await send_ws_to_user(sender_user_id, {
+                "type": "CALL_HANGUP", "call_id": call_id, "reason": "no_receiver",
+                "message": "Phòng chưa có ai khác để gọi.",
+            })
+            return
+
+        call_type = "video" if data.get("call_type") == "video" else "audio"
+        caller_name = data.get("caller_name") or "Người dùng"
+        call = {
             "caller_id": sender_user_id,
-            "receiver_id": receiver_id,
             "room_id": room_id,
             "call_type": call_type,
             "caller_name": caller_name,
             "caller_avatar": data.get("caller_avatar", ""),
+            "is_group": is_group,
+            "group_name": room.name if is_group else "",
+            "invitees": invitees,
+            "joined": {sender_user_id},
+            "declined": set(),
+            "names": {m.user_id: m.display_name for m in room.members},
             "status": "ringing",
             "created_at": time.time(),
             "start_time": None,
-            "sdp": data.get("sdp"),
         }
 
-        if receiver_id:
-            pending_call_offers[receiver_id] = call_id
+        # Gọi 1-1 mà người nhận đang bận -> báo bận ngay
+        if not is_group and any(_is_busy(uid) for uid in invitees):
+            await send_ws_to_user(sender_user_id, {
+                "type": "CALL_BUSY", "call_id": call_id, "message": "Người dùng đang có cuộc gọi khác.",
+            })
+            return
 
+        active_calls[call_id] = call
+        for uid in invitees:
+            pending_call_offers[uid] = call_id
+
+        call_title = "📞 Cuộc gọi thoại đến" if call_type == "audio" else "📹 Cuộc gọi video đến"
+        who = call["group_name"] or caller_name
         try:
-            call_title = "📞 Cuộc gọi thoại đến" if call_type == "audio" else "📹 Cuộc gọi video đến"
-            call_body = f"{caller_name} đang gọi điện cho bạn..."
             asyncio.create_task(send_push_notification(
-                [receiver_id] if receiver_id else [],
+                list(invitees),
                 title=call_title,
-                body=call_body,
+                body=f"{who} đang gọi điện cho bạn...",
                 data={
-                    "type": "CALL_OFFER",
-                    "call_id": call_id,
-                    "caller_id": sender_user_id,
-                    "caller_name": caller_name,
-                    "caller_avatar": data.get("caller_avatar", ""),
-                    "room_id": room_id,
-                    "call_type": call_type,
+                    "type": "CALL_OFFER", "call_id": call_id, "caller_id": sender_user_id,
+                    "caller_name": caller_name, "caller_avatar": call["caller_avatar"],
+                    "room_id": room_id, "call_type": call_type,
+                    "is_group": is_group, "group_name": call["group_name"],
                 },
             ))
         except Exception as push_err:
             log.warning("Push notification trigger error: %s", push_err)
 
-        if receiver_id:
-            await send_ws_to_user(receiver_id, {
-                "type": "CALL_OFFER",
-                "call_id": call_id,
-                "caller_id": sender_user_id,
-                "caller_name": caller_name,
-                "caller_avatar": data.get("caller_avatar", ""),
-                "receiver_id": receiver_id,
-                "room_id": room_id,
-                "call_type": call_type,
-                "sdp": data.get("sdp"),
-                "timestamp": int(time.time() * 1000),
-            })
-            if not is_online:
-                log.info("Receiver %s is offline. Call %s queued and push notification sent.", receiver_id, call_id)
+        for uid in invitees:
+            await send_ws_to_user(uid, build_call_offer_payload(call_id, call, uid))
 
-        async def call_timeout_checker(cid: str, s_uid: str, rec_uid: str, r_id: str, c_type: str):
-            await asyncio.sleep(45)
-            c_info = active_calls.get(cid)
-            if c_info and c_info.get("status") == "ringing":
-                active_calls.pop(cid, None)
-                if rec_uid and pending_call_offers.get(rec_uid) == cid:
-                    pending_call_offers.pop(rec_uid, None)
-                await send_ws_to_user(s_uid, {
-                    "type": "CALL_HANGUP",
-                    "call_id": cid,
-                    "reason": "timeout",
-                    "message": "Người nhận không trả lời.",
-                })
-                if r_id:
-                    call_label = "📞 Cuộc gọi thoại nhỡ" if c_type == "audio" else "📹 Cuộc gọi video nhỡ"
-                    await record_call_history_message(r_id, s_uid, f"❌ {call_label}", stub)
-
-        asyncio.create_task(call_timeout_checker(call_id, sender_user_id, receiver_id, room_id, call_type))
+        asyncio.create_task(_call_timeout_checker(call_id, stub))
 
     elif msg_type == "CALL_ANSWER":
-        caller_id = data.get("caller_id")
-        accepted = data.get("accepted", False)
-        call_info = active_calls.get(call_id)
-        if receiver_id and pending_call_offers.get(receiver_id) == call_id:
-            pending_call_offers.pop(receiver_id, None)
-        if sender_user_id and pending_call_offers.get(sender_user_id) == call_id:
+        call = active_calls.get(call_id) if isinstance(call_id, str) else None
+        if not call or sender_user_id not in call["invitees"] or sender_user_id in call["declined"]:
+            return
+        if pending_call_offers.get(sender_user_id) == call_id:
             pending_call_offers.pop(sender_user_id, None)
 
-        if accepted:
-            if call_info:
-                call_info["status"] = "connected"
-                call_info["start_time"] = time.time()
-            await send_ws_to_user(caller_id, {
+        if data.get("accepted", False):
+            call["joined"].add(sender_user_id)
+            if call["status"] == "ringing":
+                call["status"] = "connected"
+                call["start_time"] = time.time()
+            await send_ws_to_user(call["caller_id"], {
                 "type": "CALL_ANSWER",
                 "call_id": call_id,
                 "accepted": True,
                 "responder_id": sender_user_id,
-                "sdp": data.get("sdp"),
                 "timestamp": int(time.time() * 1000),
             })
         else:
-            if call_info and call_info.get("room_id"):
-                r_id = call_info["room_id"]
-                c_type = call_info.get("call_type", "audio")
-                call_label = "Cuộc gọi thoại bị từ chối" if c_type == "audio" else "Cuộc gọi video bị từ chối"
-                await record_call_history_message(r_id, caller_id, f"🚫 {call_label}", stub)
-            active_calls.pop(call_id, None)
-
-            await send_ws_to_user(caller_id, {
-                "type": "CALL_HANGUP",
-                "call_id": call_id,
-                "reason": "declined",
-                "message": "Người nhận đã từ chối cuộc gọi.",
-            })
-
-    elif msg_type == "ICE_CANDIDATE":
-        target_id = data.get("target_id") or receiver_id
-        if target_id:
-            await send_ws_to_user(target_id, {
-                "type": "ICE_CANDIDATE",
-                "call_id": call_id,
-                "sender_id": sender_user_id,
-                "candidate": data.get("candidate"),
-            })
+            await _handle_decline(call_id, call, sender_user_id, stub)
 
     elif msg_type == "CALL_HANGUP":
-        call_info = active_calls.pop(call_id, None)
-        other_user_id = data.get("target_id") or data.get("receiver_id")
+        call = active_calls.get(call_id) if isinstance(call_id, str) else None
+        if not call:
+            return
+        if sender_user_id != call["caller_id"] and sender_user_id not in call["invitees"]:
+            return  # không phải người trong cuộc gọi
+
+        # Người được mời cúp khi chưa vào -> coi như từ chối
+        if sender_user_id in call["invitees"] and sender_user_id not in call["joined"]:
+            if sender_user_id not in call["declined"]:
+                await _handle_decline(call_id, call, sender_user_id, stub)
+            return
+
         reason = data.get("reason", "ended")
-        duration = data.get("duration_seconds", 0)
+        call["joined"].discard(sender_user_id)
+        duration = int(time.time() - call["start_time"]) if call.get("start_time") else 0
 
-        if not other_user_id and call_info:
-            other_user_id = call_info["receiver_id"] if sender_user_id == call_info["caller_id"] else call_info["caller_id"]
-
-        if other_user_id:
-            if pending_call_offers.get(other_user_id) == call_id:
-                pending_call_offers.pop(other_user_id, None)
-            await send_ws_to_user(other_user_id, {
-                "type": "CALL_HANGUP",
-                "call_id": call_id,
-                "reason": reason,
-                "duration_seconds": duration,
-                "message": "Cuộc gọi đã kết thúc.",
-            })
-
-        curr_room_id = room_id or (call_info.get("room_id") if call_info else None)
-        c_type = call_type or (call_info.get("call_type") if call_info else "audio")
-        caller_id = (call_info.get("caller_id") if call_info else None) or sender_user_id
-
-        if curr_room_id:
-            if duration > 0:
-                mins = duration // 60
-                secs = duration % 60
-                time_str = f"{mins:02d}:{secs:02d}"
-                call_icon = "📞 Cuộc gọi thoại" if c_type == "audio" else "📹 Cuộc gọi video"
-                content = f"{call_icon} ({time_str})"
-                await record_call_history_message(curr_room_id, caller_id, content, stub)
-            elif reason in ("declined", "rejected"):
-                call_icon = "Cuộc gọi thoại bị từ chối" if c_type == "audio" else "Cuộc gọi video bị từ chối"
-                content = f"🚫 {call_icon}"
-                await record_call_history_message(curr_room_id, caller_id, content, stub)
-            else:
-                call_icon = "📞 Cuộc gọi thoại nhỡ" if c_type == "audio" else "📹 Cuộc gọi video nhỡ"
-                content = f"❌ {call_icon}"
-                await record_call_history_message(curr_room_id, caller_id, content, stub)
+        if call["status"] == "ringing":
+            # Người gọi huỷ khi chưa ai nhận
+            await _finish_call(call_id, call, sender_user_id, reason, "missed", 0, stub)
+        elif len(call["joined"]) <= 1:
+            # Chỉ còn một người trong cuộc gọi -> kết thúc cho tất cả
+            await _finish_call(call_id, call, sender_user_id, reason, "completed", duration, stub)
+        # Gọi nhóm còn từ 2 người trở lên: cuộc gọi tiếp tục, LiveKit tự cập nhật danh sách thành viên.
 
     elif msg_type == "CALL_BUSY":
-        target_id = data.get("target_id")
-        if target_id:
-            await send_ws_to_user(target_id, {
-                "type": "CALL_BUSY",
-                "call_id": call_id,
-                "message": "Người dùng đang có cuộc gọi khác.",
-            })
+        call = active_calls.get(call_id) if isinstance(call_id, str) else None
+        if call and sender_user_id in call["invitees"] and sender_user_id not in call["joined"]:
+            await _handle_decline(call_id, call, sender_user_id, stub, busy=True)
+
+    elif msg_type == "ICE_CANDIDATE":
+        return  # Giữ cho app bản cũ không lỗi; media đi qua LiveKit nên không còn ICE qua gateway.
 
     elif msg_type == "USER_NOTE_BROADCAST":
         note_text = (data.get("note") or "").strip()
