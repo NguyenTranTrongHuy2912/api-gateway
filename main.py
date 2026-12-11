@@ -10,7 +10,7 @@ from slowapi.errors import RateLimitExceeded
 import chat_pb2_grpc
 from core.config import JAVA_GRPC_TARGET, limiter
 from core.state import active_calls, active_user_connections  # backward-compat re-export
-from routers import admin, ai, auth, chat, friends, rooms, users, ws
+from routers import admin, ai, auth, call, chat, friends, rooms, users, ws
 from services.call_service import handle_call_signal  # backward-compat re-export
 
 
@@ -67,6 +67,7 @@ app.include_router(friends.router)
 app.include_router(rooms.router)
 app.include_router(chat.router)
 app.include_router(ai.router)
+app.include_router(call.router)
 app.include_router(ws.router)
 
 
@@ -86,7 +87,7 @@ async def get_app_version():
     return {
         "version": "2.2.0",
         "service": "api-gateway",
-        "call_signaling": "v2_fixed",
+        "call_signaling": "v3_livekit",
         "notes_broadcast": "v2_live",
         "ai_assistant": "gemini_2_5",
         "architecture": "modular_routers",
