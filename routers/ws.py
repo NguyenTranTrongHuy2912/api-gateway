@@ -17,7 +17,7 @@ from core.state import (
     translate_action_event,
     user_last_seen,
 )
-from services.call_service import handle_call_signal
+from services.call_service import build_call_offer_payload, handle_call_signal
 
 router = APIRouter(tags=["websocket"])
 
@@ -73,20 +73,16 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(default="")):
     if user_id in pending_call_offers:
         p_call_id = pending_call_offers.pop(user_id, None)
         p_call = active_calls.get(p_call_id)
-        if p_call and p_call.get("status") == "ringing" and (time.time() - p_call.get("created_at", 0) < 45):
+        if (
+            p_call
+            and p_call.get("status") in ("ringing", "connected")
+            and user_id in p_call.get("invitees", ())
+            and user_id not in p_call.get("joined", ())
+            and user_id not in p_call.get("declined", ())
+            and (time.time() - p_call.get("created_at", 0) < 45)
+        ):
             try:
-                await websocket.send_json({
-                    "type": "CALL_OFFER",
-                    "call_id": p_call_id,
-                    "caller_id": p_call["caller_id"],
-                    "caller_name": p_call["caller_name"],
-                    "caller_avatar": p_call["caller_avatar"],
-                    "receiver_id": user_id,
-                    "room_id": p_call["room_id"],
-                    "call_type": p_call["call_type"],
-                    "sdp": p_call.get("sdp"),
-                    "timestamp": int(p_call["created_at"] * 1000),
-                })
+                await websocket.send_json(build_call_offer_payload(p_call_id, p_call, user_id))
             except Exception:
                 pass
 
