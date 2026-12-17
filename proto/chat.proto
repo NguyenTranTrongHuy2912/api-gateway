@@ -41,9 +41,10 @@ service ChatService {
 }
 
 enum MessageType {
-  MESSAGE_TYPE_TEXT = 0;    // mặc định: tin cũ không có trường này vẫn là text
+  MESSAGE_TYPE_TEXT = 0; 
   MESSAGE_TYPE_IMAGE = 1;
-  MESSAGE_TYPE_VIDEO = 2;   // dành sẵn, chưa hỗ trợ
+  MESSAGE_TYPE_VIDEO = 2;  
+  MESSAGE_TYPE_FILE = 3;
 }
 
 message ChatMessage {

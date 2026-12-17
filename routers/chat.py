@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import re
 import time
 import uuid
@@ -288,13 +289,11 @@ async def send_message(
     request: Request,
     user_id: str = Depends(get_current_user),
 ):
-    grpc_msg_type = (
-        chat_pb2.MESSAGE_TYPE_IMAGE
-        if payload.type == "IMAGE"
-        else chat_pb2.MESSAGE_TYPE_VIDEO
-        if payload.type == "VIDEO"
-        else chat_pb2.MESSAGE_TYPE_TEXT
-    )
+    grpc_msg_type = {
+        "IMAGE": chat_pb2.MESSAGE_TYPE_IMAGE,
+        "VIDEO": chat_pb2.MESSAGE_TYPE_VIDEO,
+        "FILE": chat_pb2.MESSAGE_TYPE_FILE,
+    }.get(payload.type, chat_pb2.MESSAGE_TYPE_TEXT)
     msg_content = payload.content
     if payload.type == "FILE" and not msg_content:
         msg_content = f"[Tài liệu] {payload.file_name or 'Tập tin'}"
@@ -310,31 +309,19 @@ async def send_message(
         media_width=payload.media_width,
         media_height=payload.media_height,
         media_duration_ms=payload.media_duration_ms,
+        reply_to=(
+            json.dumps(payload.reply_to.model_dump(), ensure_ascii=False)
+            if payload.reply_to
+            else ""
+        ),
+        file_name=payload.file_name or "",
+        file_size=payload.file_size or 0,
+        is_forwarded=payload.is_forwarded,
     )
     try:
         resp = await request.app.state.stub.SendMessage(grpc_request, timeout=GRPC_TIMEOUT)
     except grpc.RpcError as e:
         raise to_http_error(e, expose_details=True)
-
-    if mongo_db is not None:
-        try:
-            up_fields = {}
-            if payload.reply_to:
-                up_fields["reply_to"] = payload.reply_to.model_dump()
-            if payload.is_forwarded:
-                up_fields["is_forwarded"] = True
-            if payload.type == "FILE":
-                up_fields["type"] = "FILE"
-                up_fields["file_name"] = payload.file_name
-                up_fields["file_size"] = payload.file_size
-                up_fields["media_url"] = payload.media_url
-            if up_fields:
-                mongo_db["messages"].update_one(
-                    {"_id": resp.message_id or grpc_request.message_id},
-                    {"$set": up_fields},
-                )
-        except Exception as ex:
-            log.warning("Could not persist extra fields to Mongo: %s", ex)
 
     asyncio.create_task(notify_new_message(
         room_id=payload.room_id,

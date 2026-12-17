@@ -9,9 +9,7 @@ from slowapi.errors import RateLimitExceeded
 
 import chat_pb2_grpc
 from core.config import JAVA_GRPC_TARGET, limiter
-from core.state import active_calls, active_user_connections  # backward-compat re-export
 from routers import admin, ai, auth, call, chat, friends, rooms, users, ws
-from services.call_service import handle_call_signal  # backward-compat re-export
 
 
 @asynccontextmanager
